@@ -483,7 +483,7 @@ ft_model_path = "modello_cnn_pesi.pth"
 torch.save(modello_addestrato.state_dict(), ft_model_path)
 
 # ==========================================
-# 6. PERFORMANCE REPORT
+# 7. PERFORMANCE REPORT
 # ==========================================
 
 def evaluate_advanced_metrics(model, test_loader):
