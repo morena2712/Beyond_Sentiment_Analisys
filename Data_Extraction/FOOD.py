@@ -1,5 +1,3 @@
-```
-
 from metacontentlibraryapi import MetaContentLibraryAPIClient as client
 
 params ={"q": "food lifestyle (healthy|fastfood)", "fields": "id, name, username, account_type, follower_count, biography"}
@@ -109,5 +107,3 @@ for i in range(0,len(post_ids), 10):
     print(current_post_id)
     utils.download_multimedia_by_content_ids(current_post_id)
     time.sleep(60)
-
-```
