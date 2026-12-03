@@ -8,12 +8,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
+from torchvision import transforms
 from torch.utils.data import Dataset, DataLoader, random_split
 from PIL import Image
 import numpy as np
-from sklearn.metrics import classification_report, multilabel_confusion_matrix
-import matplotlib.pyplot as plt
-import seaborn as sns
+
+# ==========================================
+# 1. EXTRACT DATA FROM TEXTUAL MODEL
+# ==========================================
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -52,7 +54,6 @@ def encode_sentiment(sentiment_str, confidence):
         return torch.tensor([0.0, 0.0, conf], dtype=torch.float32)
     else:
         return torch.tensor([0.0, conf, 0.0], dtype=torch.float32)
-
 
 extracted_text_dataset = []
 
@@ -97,6 +98,9 @@ for domain, model_path in MODEL_PATHS.items():
 save_path = "text_features_cache.pt"
 torch.save(extracted_text_dataset, save_path)
 
+# ==========================================
+# 2. EXTRACT DATA FROM FEATURES EXTRACTION MODEL
+# ==========================================
 
 base_dir = Path("/home/jovyan")
 
@@ -114,11 +118,9 @@ for domain, folder_name in DOMAIN_FOLDERS.items():
     folder_path = base_dir / folder_name
     
     if folder_path.exists() and folder_path.is_dir():
-        print(f"Esplorazione cartella: {folder_path.name}...")
         for file_path in folder_path.iterdir():
             if file_path.is_file() and str(file_path).lower().endswith(valid_extensions):
-                
-                # Dividiamo la stringa usando "_" come separatore e prendiamo il primo pezzo [0]
+
                 post_id_reale = file_path.name.split('_')[0]
                 
                 image_data.append({
@@ -133,12 +135,10 @@ df_images = pd.DataFrame(image_data)
 output_csv = "all_images_metadata.csv"
 df_images.to_csv(output_csv, index=False)
 
-print(f"\n✅ Operazione completata! Trovate {len(df_images)} immagini.")
 display(df_images.head())
 
-
 # ==========================================
-# 1. DATASET PER L'INFERENZA (Invariato)
+# 3. INFERENCE DATASET
 # ==========================================
 class MSREInferenceDataset(Dataset):
     def __init__(self, csv_file, transform=None):
@@ -191,11 +191,11 @@ class LightweightMultiTaskCNN(nn.Module):
         
         self.person_gate  = nn.Sequential(nn.Linear(64, 1), nn.Sigmoid())
         self.scene_head   = nn.Sequential(nn.Linear(64, 4))
-        self.framing_head = nn.Sequential(nn.Linear(64, 4)) # <-- NUOVO: Framing a 4 classi
+        self.framing_head = nn.Sequential(nn.Linear(64, 4))
         self.skin_head    = nn.Sequential(nn.Linear(64, 1), nn.Sigmoid())
         self.bmi_head     = nn.Sequential(nn.Linear(64, 5)) 
-        self.kin_head     = nn.Sequential(nn.Linear(64, 4)) # <-- AGGIORNATO: Passato da 3 a 4 classi
-        self.garment_head = nn.Sequential(nn.Linear(64, 5)) # <-- AGGIORNATO: Passato da 6 a 5 classi
+        self.kin_head     = nn.Sequential(nn.Linear(64, 4))
+        self.garment_head = nn.Sequential(nn.Linear(64, 5))
         
         for m in self.modules():
             if isinstance(m, nn.Conv2d) or isinstance(m, nn.Linear):
@@ -214,23 +214,21 @@ class LightweightMultiTaskCNN(nn.Module):
             self.kin_head(feat),
             self.garment_head(feat)
         )
+        
 # ==========================================
-# 2. FUNZIONE DI ESTRAZIONE IBRIDA (CMA + Meta)
+# 4. HYBRID EXTRACTION FUNCTION (CMA + Meta-Data)
 # ==========================================
 def extract_hybrid_image_features(model, csv_file, save_path="hybrid_image_features.pt"):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = model.to(device)
     model.eval()
-    
-    # 1. IMPOSTAZIONE DELL'HOOK PER LA CMA
+
     activation = {}
     def get_activation(name):
         def hook(model, input, output):
             activation[name] = output.detach()
         return hook
-        
-    # Registriamo l'hook sull'ultimo layer convoluzionale prima dell'AdaptiveAvgPool2d
-    # Nel tuo backbone, è il livello 14 (Dropout2d)
+
     hook_handle = model.backbone[14].register_forward_hook(get_activation('spatial_map'))
     
     dataset = MSREInferenceDataset(csv_file, transform=test_transform)
@@ -243,94 +241,74 @@ def extract_hybrid_image_features(model, csv_file, save_path="hybrid_image_featu
         for images, post_ids in loader:
             images = images.to(device)
             
-            # FORWARD PASS FIXATO: Ora spacchettiamo tutti e 7 gli output (incluso framing)
             o_p, o_s, o_f, o_skin, o_bmi, o_kin, o_garm = model(images)
-            
-            # 2. RECUPERO FEATURE MAP (Per CMA)
-            # Shape del batch: (Batch, 128 canali, 28, 28)
+
             spatial_map = activation['spatial_map']
-            
-            # 3. CREAZIONE METADATI (Per Late Fusion)
-            prob_person  = o_p                            # (Batch, 1)
-            prob_scene   = F.softmax(o_s, dim=1)          # (Batch, 4)
-            prob_framing = F.softmax(o_f, dim=1)          # (Batch, 4) <-- Aggiunto framing
-            prob_skin    = o_skin                         # (Batch, 1)
-            prob_bmi     = torch.sigmoid(o_bmi)           # (Batch, 5)
-            prob_kin     = F.softmax(o_kin, dim=1)        # (Batch, 4) <-- Corretto da 3 a 4
-            prob_garm    = torch.sigmoid(o_garm)          # (Batch, 5) <-- Corretto da 6 a 5
-            
-            # Concateniamo tutto: 1 + 4 + 4 + 1 + 5 + 4 + 5 = 24 dimensioni esatte
+
+            prob_person  = o_p
+            prob_scene   = F.softmax(o_s, dim=1)
+            prob_framing = F.softmax(o_f, dim=1)
+            prob_skin    = o_skin
+            prob_bmi     = torch.sigmoid(o_bmi)
+            prob_kin     = F.softmax(o_kin, dim=1)
+            prob_garm    = torch.sigmoid(o_garm)
+
             batch_v_meta = torch.cat([
                 prob_person, prob_scene, prob_framing, prob_skin, 
                 prob_bmi, prob_kin, prob_garm
             ], dim=1)
-            
-            # 4. SALVATAGGIO NEL DIZIONARIO MAPPATO PER POST_ID
+
             for i, pid in enumerate(post_ids):
-                # Trasformiamo la mappa spaziale 28x28 in una sequenza di 784 patch per la CMA
-                # Shape: da (128, 28, 28) a (784, 128)
                 sample_seq = spatial_map[i].view(128, -1).permute(1, 0).cpu()
                 
                 extracted_features[pid] = {
-                    "v_img_seq": sample_seq,          # Da dare in pasto all'attenzione
-                    "v_img_meta": batch_v_meta[i].cpu() # Da dare in pasto alla Late Fusion
+                    "v_img_seq": sample_seq,
+                    "v_img_meta": batch_v_meta[i].cpu()
                 }
-                
-    # Rimuoviamo l'hook a fine operazione per pulizia
+
     hook_handle.remove()
-    
     torch.save(extracted_features, save_path)
     return extracted_features
 
 # ==========================================
-# 3. ESECUZIONE
+# 5. RUNNING CODE
 # ==========================================
-from torchvision import transforms
 
 if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    # 1. Definiamo le trasformazioni per le immagini in inferenza
+
     test_transform = transforms.Compose([
         transforms.Resize((224, 224)),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5])
     ])
-    
-    # 2. Inizializziamo l'architettura vuota
-    # (Assicurati che la classe LightweightMultiTaskCNN sia definita prima di questo blocco)
+
     modello_caricato = LightweightMultiTaskCNN().to(device)
-    
-    # 3. Carichiamo i pesi dal disco
-    ft_model_path = "modello_cnn_pesi.pth" # Sostituisci con il percorso reale in cui hai salvato il modello
+
+    ft_model_path = "modello_cnn_pesi.pth"
     modello_caricato.load_state_dict(torch.load(ft_model_path, map_location=device))
-    
-    # 4. Lanciamo l'estrazione
+
     features_dict = extract_hybrid_image_features(
         model=modello_caricato, 
         csv_file="all_images_metadata.csv"
     )
 
 # ==========================================
-# 1. DATASET UNIFICATO (Testo + Immagini)
+# 6. TEXT+IMAGE DATASET
 # ==========================================
+
 class HybridFeaturesDataset(Dataset):
     def __init__(self, text_features_file, image_features_file):
-        # Carichiamo i dati pre-estratti
         self.text_data = torch.load(text_features_file)
         self.image_data = torch.load(image_features_file)
-        
-        # Filtriamo solo i commenti che hanno un'immagine corrispondente (sicurezza extra)
+
         self.valid_data = []
         for item in self.text_data:
             pid = str(item["post_id"])
             if pid in self.image_data:
-                # Uniamo le features nel dizionario
                 item["v_img_seq"] = self.image_data[pid]["v_img_seq"]
                 item["v_img_meta"] = self.image_data[pid]["v_img_meta"]
                 self.valid_data.append(item)
-                
-        print(f"Dataset caricato: {len(self.valid_data)} coppie testo-immagine valide trovate.")
 
     def __len__(self):
         return len(self.valid_data)
@@ -339,24 +317,20 @@ class HybridFeaturesDataset(Dataset):
         return self.valid_data[idx]
 
 # ==========================================
-# 2. ARCHITETTURA DEL MODELLO
+# 7. HYBRID MODEL ARCHITECTURE
 # ==========================================
+
 class HybridHateSpeechModel(nn.Module):
     def __init__(self, txt_dim=768, img_seq_dim=128, img_meta_dim=24, embed_dim=256, num_classes=3):
         super(HybridHateSpeechModel, self).__init__()
-        
-        # A. Proiezioni per allineare le dimensioni prima della CMA
+
         self.text_proj = nn.Linear(txt_dim, embed_dim)
         self.img_proj = nn.Linear(img_seq_dim, embed_dim)
-        
-        # B. Cross-Modal Attention (Il commento interroga l'immagine)
+
         self.cma = nn.MultiheadAttention(embed_dim, num_heads=8, batch_first=True, dropout=0.2)
-        
-        # C. Calcolo della dimensione della Late Fusion
-        # CMA(256) + Comm_CLS(768) + Capt_CLS(768) + Img_Meta(24) + Sentiment(3) = 1819
+
         total_fusion_dim = embed_dim + txt_dim + txt_dim + img_meta_dim + 3
-        
-        # D. Classificatore Finale
+
         self.classifier = nn.Sequential(
             nn.Linear(total_fusion_dim, 512),
             nn.BatchNorm1d(512),
@@ -368,29 +342,24 @@ class HybridHateSpeechModel(nn.Module):
             nn.ReLU(),
             nn.Dropout(0.3),
             
-            nn.Linear(128, num_classes) # Logits grezzi per (Hate Speech, Body Shaming, Sexism)
+            nn.Linear(128, num_classes)
         )
 
     def forward(self, v_comm_seq, v_img_seq, v_comm_cls, v_capt_cls, v_img_meta, v_sent):
-        # 1. Preparazione input per CMA
-        Q = self.text_proj(v_comm_seq) # Query: Testo
-        K = self.img_proj(v_img_seq)   # Key: Immagine
-        V = K                          # Value: Immagine
-        
-        # 2. Cross-Modal Attention
+        Q = self.text_proj(v_comm_seq)
+        K = self.img_proj(v_img_seq)
+        V = K
+
         cma_out, _ = self.cma(Q, K, V)
-        
-        # Pooling temporale (prendiamo il valore massimo lungo la sequenza dei token)
+
         cma_pooled, _ = torch.max(cma_out, dim=1) 
 
-        # 3. Late Fusion (Concatenazione di tutto il contesto)
         fused = torch.cat([
-            cma_pooled,  # Risultato dell'attenzione (256)
-            v_comm_cls,  # Senso globale del commento (768)
-            v_capt_cls,  # Contesto globale della caption (768)
-            v_img_meta,  # Metadati CNN (BMI, Skin, ecc.) (24)
-            v_sent       # Sentiment NLP (3)
+            cma_pooled,
+            v_comm_cls,
+            v_capt_cls,
+            v_img_meta,
+            v_sent
         ], dim=1)
-        
-        # 4. Predizione finale
+
         return self.classifier(fused)
