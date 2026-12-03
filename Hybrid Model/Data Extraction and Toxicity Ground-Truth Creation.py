@@ -18,7 +18,7 @@ TARGET_PER_CATEGORIA = 200
 dataset_finale = []
 
 # ==========================================
-# 1. ESTRAZIONE E BILANCIAMENTO
+# 1. DATA EXTRACTION E BALANCING
 # ==========================================
 
 for domain, file_name in COMMENT_FILES.items():
